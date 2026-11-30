@@ -24,6 +24,134 @@ def register_adapter(*move_names):
     return deco
 
 
+def _gamma_step(updater, move):
+    """Shared gamma adaptation of ``DERescale`` / ``DESnookerRescale``
+    (cold chain acceptance since the last call)."""
+    if updater.time > 0:
+        mean_af = np.mean(
+            (move.accepted[0] - updater.previously_accepted)
+            / (move.num_proposals - updater.previous_iter)
+        )
+        step = 1.0
+        if np.isnan(mean_af):
+            pass
+        elif mean_af > 0.31:
+            if updater.scale < 2.0:
+                step = 1.1
+        elif mean_af < 0.2:
+            if updater.scale > 0.20:
+                step = 0.9
+        else:
+            step = np.sqrt(mean_af / updater.target_acceptance)
+        updater.scale *= step
+        for key in move.gamma0.keys():
+            move.gamma0[key] *= step
+        if updater.verbose:
+            print(f"[{type(move).__name__}] acceptance {mean_af:.3f}, gamma scale {updater.scale:.3f}")
+    updater.previously_accepted = move.accepted[0].copy()
+    updater.previous_iter = move.num_proposals
+
+
+@register_adapter("MHDEMove")
+class MHDERescale(object):
+    """Updater of :class:`MHDEMove`: gamma adaptation as ``DERescale`` and
+    refresh of the per-temperature archives with the samples of every
+    temperature given by ``Update_container`` (``needs_all_temps``).
+
+    Args:
+        target_acceptance (float, optional): (default: ``0.234``)
+        update_archive (bool, optional): Refresh the archive at every call.
+            (default: ``True``)
+        verbose (bool, optional): (default: ``False``)
+
+    """
+
+    default_update_interval = 50
+    needs_chain = True
+    needs_all_temps = True
+
+    def __init__(self, target_acceptance=0.234, update_archive=True, verbose=False):
+        self.target_acceptance = target_acceptance
+        self.update_archive = update_archive
+        self.verbose = verbose
+        self.time = 0
+        self.scale = 1.0
+        self.previously_accepted = 0
+        self.previous_iter = 0
+
+    def __call__(self, move, chain):
+        _gamma_step(self, move)
+        if self.update_archive and chain is not None:
+            for name in move.gamma0.keys():
+                if name in chain:
+                    # chain[name]: (ntemps, n, ndim), one archive per temperature
+                    move.set_archive(name, chain[name])
+            if self.verbose:
+                for name in move.archive:
+                    print(f"[MHDEMove] {name}: archive per mode {move.archive_counts(name)}")
+        self.time += 1
+
+    def get_state(self, move):
+        return {"scale": self.scale, "gamma0": dict(move.gamma0), "archive": dict(move.archive)}
+
+    def set_state(self, move, state):
+        move.gamma0.update(state["gamma0"])
+        move.archive.update(state.get("archive", dict()))
+        self.scale = state["scale"]
+
+
+
+@register_adapter("MHDESnookerMove")
+class MHDESnookerRescale(object):
+    """Updater of :class:`MHDESnookerMove`: gamma adaptation as
+    ``DESnookerRescale`` and refresh of the per-temperature archives with the
+    samples of every temperature given by ``Update_container``
+    (``needs_all_temps``). The per-mode scales of the move are recomputed from
+    the new archive.
+
+    Args:
+        target_acceptance (float, optional): (default: ``0.30``)
+        update_archive (bool, optional): Refresh the archive at every call.
+            (default: ``True``)
+        verbose (bool, optional): (default: ``False``)
+
+    """
+
+    default_update_interval = 50
+    needs_chain = True
+    needs_all_temps = True
+
+    def __init__(self, target_acceptance=0.30, update_archive=True, verbose=False):
+        self.target_acceptance = target_acceptance
+        self.update_archive = update_archive
+        self.verbose = verbose
+        self.time = 0
+        self.scale = 1.0
+        self.previously_accepted = 0
+        self.previous_iter = 0
+
+    def __call__(self, move, chain):
+        _gamma_step(self, move)
+        if self.update_archive and chain is not None:
+            for name in move.gamma0.keys():
+                if name in chain:
+                    # chain[name]: (ntemps, n, ndim), one archive per temperature
+                    move.set_archive(name, chain[name])
+            if self.verbose:
+                for name in move.archive:
+                    print(f"[MHDESnookerMove] {name}: archive per mode {move.archive_counts(name)}")
+        self.time += 1
+
+    def get_state(self, move):
+        return {"scale": self.scale, "gamma0": dict(move.gamma0), "archive": dict(move.archive)}
+
+    def set_state(self, move, state):
+        move.gamma0.update(state["gamma0"])
+        move.archive.update(state.get("archive", dict()))
+        move.mode_scale.clear()
+        self.scale = state["scale"]
+
+
 @register_adapter("MALAMove")
 class MALARescale(object):
     """Adaptive updater for :class:`MALAMove`, compatible with
@@ -590,6 +718,16 @@ class Update_container(object):
             for p in samp.branch_names
         }
 
+    @staticmethod
+    def _build_chain_all_temps(samp, discard):
+        """Samples of every temperature, ``{name: (ntemps, n, ndim)}``."""
+        samples = samp.get_chain(discard=discard)
+        out = {}
+        for p in samp.branch_names:
+            x = samples[p][:, :, :, 0]  # (nsteps, ntemps, nwalkers, ndim)
+            out[p] = x.transpose(1, 0, 2, 3).reshape(x.shape[1], -1, samp.ndims[p])
+        return out
+
     def _write_acc_rate(self, samp, current_it):
         acc_rates_txt = [f"{np.mean(mv.acceptance_fraction[0]):.5f}" for mv in samp.moves]
         swaps_rate = "\t".join([f"{x:.5f}" for x in samp.swap_acceptance_fraction[:3]])
@@ -632,12 +770,18 @@ class Update_container(object):
             ]
 
             chain = None
-            if any(updater.needs_chain for _, updater in due_updaters):
+            chain_all_temps = None
+            if any(updater.needs_chain and not getattr(updater, "needs_all_temps", False)
+                   for _, updater in due_updaters):
                 chain = self._build_chain(samp, discard)
+            if any(getattr(updater, "needs_all_temps", False) for _, updater in due_updaters):
+                chain_all_temps = self._build_chain_all_temps(samp, discard)
 
             for inds, updater in due_updaters:
                 move = _resolve_move(samp.moves, inds)
-                if updater.needs_chain:
+                if getattr(updater, "needs_all_temps", False):
+                    updater(move, chain_all_temps)
+                elif updater.needs_chain:
                     updater(move, chain)
                 else:
                     updater(move)

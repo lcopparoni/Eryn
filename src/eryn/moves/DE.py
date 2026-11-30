@@ -3,7 +3,8 @@
 import numpy as np
 from functools import lru_cache
 
-from eryn.moves.red_blue import RedBlueMove
+from .red_blue import RedBlueMove
+from .mh import MHMove
 import copy
 
 __all__ = ["DEMove", "DESnookerMove"]
@@ -229,6 +230,274 @@ class DEMove(RedBlueMove):
         if self.use_gpu and not self.return_gpu:
             factors = factors.get()
         return newpos, factors
+
+
+class _ModeArchive(object):
+    """Archive of chain samples shared by the DE moves. Template class, 
+    If mode label is specified It allows for sampling in Mode subsets
+    """
+
+    def _init_archive(self,
+                      mode_label = None,
+                      archive = dict(), 
+                      max_archive = 1000,
+                      min_points = 10
+        ):
+        if mode_label is None:
+            self.mode_label = lambda x: np.zeros(np.shape(x)[:-1], dtype=np.int64)
+            self.nmodes = 1
+        else:
+            self.mode_label = mode_label
+            self.nmodes = mode_label.nmodes
+        self.max_archive = max_archive
+        self.min_points = min_points
+        self.archive = dict()
+        for name, samples in archive.items():
+            self.set_archive(name, samples)
+
+    def set_archive(self, name, samples, rng=np.random):
+        """Set the archive of ``name`` from ``samples`` of shape ``(nt, n, ndim)``
+        (one block per temperature, from the cold one) or ``(n, ndim)`` (cold
+        only). Each temperature is split by mode, keeping at most
+        ``max_archive`` random points per mode."""
+        samples = np.asarray(samples)
+        if samples.ndim == 2:
+            samples = samples[None]
+        out = []
+        for samples_t in samples:
+            labels = self.mode_label(samples_t)
+            out_t = []
+            for k in range(self.nmodes):
+                x_k = samples_t[labels == k]
+                if len(x_k) > self.max_archive:
+                    x_k = x_k[rng.choice(len(x_k), self.max_archive, replace=False)]
+                out_t.append(np.array(x_k))
+            out.append(out_t)
+        self.archive[name] = out
+
+    def archive_counts(self, name):
+        if name not in self.archive:
+            return np.zeros((0, self.nmodes), dtype=int)
+        return np.array([[len(x_k) for x_k in arch_t] for arch_t in self.archive[name]])
+
+    def _draw(self, name, k, npts, rng):
+        """Draw npts distinct archive points of the walker's mode for each walker
+        and temperature, from the archive of the walker's temperature
+        (temperatures without an archive are skipped). ``k`` are the walker modes, shape ``(n_temps, n_walkers)``.
+
+        Returns:
+            tuple: points ``(n_temps, n_walkers, npts, ndim)`` (``None`` if no walker
+                uses the archive) and the mask of walkers using the archive.
+        """
+        arch = self.archive[name]
+        n_temps, n_walkers = k.shape
+    
+        ok = np.zeros((n_temps, n_walkers), dtype=bool)
+        pts = None
+    
+        min_size = max(self.min_points, npts)
+    
+        for t in range(min(n_temps, len(arch))):
+            for mode in np.unique(k[t]):
+                walkers = np.flatnonzero(k[t] == mode)
+                x = arch[t][mode]
+    
+                if len(x) < min_size:
+                    continue
+    
+                if pts is None:
+                    pts = np.empty(
+                        (n_temps, n_walkers, npts, x.shape[-1]),
+                        dtype=x.dtype
+                    )
+    
+                for i in walkers:
+                    pts[t, i] = x[rng.choice(len(x), npts, replace=False)]
+    
+                ok[t, walkers] = True
+    
+        return pts, ok
+
+    def _archive_rows(self, s, name):
+        """Walkers of all temperatures, shape ``(ntemps, Ns, ndim)``."""
+        ntemps, Ns, nleaves_max, ndim = s.shape
+        if nleaves_max != 1:
+            raise ValueError("Archive DE moves support only nleaves_max = 1.")
+        return s[:, :, 0, :]
+
+class MHDEMove(MHMove, _ModeArchive):
+    """
+    DE move which samples from an archive of samples
+    Args:
+        gamma_all (dict): scale for the DE component
+        mode_label (SkyModeLabel): Sky mode of each point.
+        archive (dict, optional): Keys are branch names, values are the initial
+            archive samples, shape ``(nt, n, ndim)`` (one block per temperature,
+            from the cold one) or ``(n, ndim)`` (cold only). Temperature ``t``
+            draws from its own archive. (default: ``{}``, the standard DE
+            proposal is used until the updater fills the archive)
+        max_archive (int, optional): Maximum archive points per mode. (default: ``1000``)
+        min_points (int, optional): Minimum archive points in a mode to use it.
+            (default: ``10``)
+        sigma, factor, modehopping, method: as in ``DEMove``.
+
+    """
+
+    def __init__(
+        self,
+        gamma_all=dict(),
+        mode_label=None,
+        archive=dict(),
+        max_archive=1000,
+        min_points=10,
+        sigma=1e-5,
+        factor=100.0,
+        modehopping=-1.0,
+        method="emcee",
+        **kwargs
+    ):
+        names = list(gamma_all.keys())
+        self.gamma0 = dict()
+        self.modehopping = dict()
+        self.sigma = sigma
+        self.log_factor = np.log(factor)
+        if method == "emcee":
+            self.get_factor = self._get_factor_emcee
+        elif method == "bilby":
+            self.get_factor = self._get_factor_bilby
+        else:
+            raise ValueError(f"method {method} is not available, only bilby and emcee are available")
+        if isinstance(modehopping, float):
+            self.modehopping = {name: modehopping for name in names}
+            self.gamma0 = dict(gamma_all)
+        else:
+            for name in names:
+                self.gamma0[name] = gamma_all[name]
+                self.modehopping[name] = modehopping.get(name, -1.0)
+
+        self._init_archive(mode_label, archive, max_archive, min_points)
+        MHMove.__init__(self, **kwargs)
+
+    def _get_factor_emcee(self, ntemps, Ns, rng):
+        return 1 + self.sigma * rng.randn(ntemps, Ns, 1, 1)
+
+    def _get_factor_bilby(self, ntemps, Ns, rng):
+        scale0 = rng.randn(ntemps, Ns, 1, 1)
+        rescale = rng.uniform(-1.0, 1.0, size=(ntemps, Ns, 1, 1)) * self.log_factor
+        return scale0 * np.exp(rescale)
+
+    def get_new_points(self, name, s, rng):
+        """DE jump for all walkers, shape ``(ntemps, nwalkers, 1, ndim)``.
+
+        The two points defining the jump are two other walkers at the same
+        temperature (standard DE), replaced by two archive points of the walker's
+        mode, from the archive of the walker's temperature, when that mode has
+        enough archive points.
+
+        Returns:
+            tuple: new points and log factors, shape ``(ntemps, nwalkers)``
+                (``-inf`` for archive jumps landing in a different mode).
+
+        """
+        ntemps, nwalkers, nleaves_max, ndim_here = s.shape
+        if rng.random() < self.modehopping[name]:
+            g0 = 1.0
+        else:
+            g0 = self.gamma0[name] * self.gamma_factor
+
+        # Ensamble DE: pair of distinct walkers, both different from the walker
+        pairs = _get_nondiagonal_pairs(nwalkers - 1)
+        p = pairs[rng.choice(len(pairs), size=(ntemps, nwalkers))]
+        p += p >= np.arange(nwalkers)[None, :, None]
+        z1 = np.take_along_axis(s, p[..., 0][..., None, None], axis=1)
+        z2 = np.take_along_axis(s, p[..., 1][..., None, None], axis=1)
+
+        factors = np.zeros((ntemps, nwalkers))
+        ok = None
+        if name in self.archive:
+            x = self._archive_rows(s, name)
+            k = self.mode_label(x)
+            z, ok = self._draw(name, k, 2, rng)
+            if z is not None:
+                z1[ok] = z[ok, 0][:, None, :]
+                z2[ok] = z[ok, 1][:, None, :]
+            else:
+                ok = None
+
+        if self.periodic is not None:
+            diff = self.periodic.distance(
+                {name: z1.reshape(ntemps * nwalkers, nleaves_max, ndim_here)},
+                {name: z2.reshape(ntemps * nwalkers, nleaves_max, ndim_here)},
+            )[name].reshape(ntemps, nwalkers, nleaves_max, ndim_here)
+        else:
+            diff = z2 - z1
+        temp = s + g0 * diff
+
+        # archive jumps must stay in the walker's mode
+        if ok is not None:
+            if self.periodic is not None:
+                temp_w = self.periodic.wrap(
+                    {name: temp.reshape(ntemps * nwalkers, nleaves_max, ndim_here)}
+                )[name].reshape(temp.shape)
+            else:
+                temp_w = temp
+            changed = ok & (self.mode_label(temp_w[:, :, 0, :]) != k)
+            factors[changed] = -np.inf
+
+        # get from gpu or not
+        if self.use_gpu and not self.return_gpu:
+            temp = temp.get()
+        return temp, factors
+
+    def get_proposal(self, branches_coords, random, branches_inds=None, **kwargs):
+
+        """Standard DE proposal, replaced by the archive jump for the walkers
+        whose temperature and mode are in the archive."""
+        q = {}
+        factors = 0.0
+
+        for name, coords in zip(branches_coords.keys(), branches_coords.values()):
+            ntemps, nwalkers, nleaves_max, _ = coords.shape
+            # setup inds accordingly
+            self.gamma_factor = self.get_factor(ntemps, nwalkers, random)
+            if branches_inds is None:
+                inds = np.ones((ntemps, nwalkers, nleaves_max), dtype=bool)
+            else:
+                inds = branches_inds[name]
+
+            inds_here = np.where(inds == True)
+            q[name] = coords.copy()
+
+            new_coords, new_factors = self.get_new_points(name, coords, random)
+            q[name][inds_here] = new_coords[inds_here]
+            factors = factors + new_factors
+
+        # handle periodic parameters
+        if self.periodic is not None:
+            q = self.periodic.wrap(
+                {
+                    name: tmp.reshape((ntemps * nwalkers,) + tmp.shape[-2:])
+                    for name, tmp in q.items()
+                },
+                xp=self.xp,
+            )
+
+            q = {
+                name: tmp.reshape(
+                    (
+                        ntemps,
+                        nwalkers,
+                    )
+                    + tmp.shape[-2:]
+                )
+                for name, tmp in q.items()
+            }
+
+        return q, factors
+
+
+
+
 
 @lru_cache(maxsize=1)
 def _get_nondiagonal_pairs(n: int) -> np.ndarray:

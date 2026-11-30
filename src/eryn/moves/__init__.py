@@ -24,8 +24,8 @@ from .multipletry import MultipleTryMove
 
 # additional moves
 from .mala import MALAMove
-from .DE import DEMove
-from .DESnooker import DESnookerMove
+from .DE import DEMove, MHDEMove
+from .DESnooker import DESnookerMove, MHDESnookerMove
 from .scam import SCAMMove
 __all__ = [
     "Move",
@@ -44,5 +44,7 @@ __all__ = [
     "SCAMMove",
     "DEMove",
     "DESnookerMove",
+    "MHDEMove",
+    "MHDESnookerMove",
     "MALAMove"
 ]
