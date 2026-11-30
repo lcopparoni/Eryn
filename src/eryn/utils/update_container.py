@@ -62,6 +62,12 @@ class MHDERescale(object):
         target_acceptance (float, optional): (default: ``0.234``)
         update_archive (bool, optional): Refresh the archive at every call.
             (default: ``True``)
+        archive_window (int, optional): During the adaptation, build the archive
+            from the last ``archive_window`` iterations only (rolling archive).
+            ``None`` uses the chain cut of ``Update_container`` (last 20% of the
+            run). At the end of the adaptation (``stop_update``) the archive is
+            refreshed once more with that cut and then stays fixed.
+            (default: ``None``)
         verbose (bool, optional): (default: ``False``)
 
     """
@@ -70,9 +76,12 @@ class MHDERescale(object):
     needs_chain = True
     needs_all_temps = True
 
-    def __init__(self, target_acceptance=0.234, update_archive=True, verbose=False):
+    def __init__(self, target_acceptance=0.234, update_archive=True, archive_window=None, verbose=False):
         self.target_acceptance = target_acceptance
         self.update_archive = update_archive
+        if archive_window is not None and int(archive_window) < 1:
+            raise ValueError(f"archive_window must be a positive number of iterations, got {archive_window}")
+        self.archive_window = None if archive_window is None else int(archive_window)
         self.verbose = verbose
         self.time = 0
         self.scale = 1.0
@@ -670,6 +679,7 @@ class Update_container(object):
         self._plot_iteration = plot_iteration
         self._acc_rate_step = acc_rate_step
         self._stop_update = stop_update
+        self._final_archive_done = False
         self._dump_interval = dump_interval
         self.plot_kwargs = plot_kwargs if plot_kwargs is not None else dict()
         updater_kwargs = updater_kwargs if updater_kwargs is not None else dict()
@@ -728,6 +738,25 @@ class Update_container(object):
             out[p] = x.transpose(1, 0, 2, 3).reshape(x.shape[1], -1, samp.ndims[p])
         return out
 
+    def _final_archive_refresh(self, samp, discard):
+        """Last archive refresh of the updaters with a rolling ``archive_window``,
+        with the standard chain cut ``discard``."""
+        rolling = [(inds, updater) for inds, updater in self.updaters.items()
+                   if getattr(updater, "archive_window", None) is not None
+                   and getattr(updater, "update_archive", False)]
+        if not rolling:
+            return
+        chain_all_temps = self._build_chain_all_temps(samp, discard)
+        for inds, updater in rolling:
+            move = _resolve_move(samp.moves, inds)
+            for name in move.gamma0.keys():
+                if name in chain_all_temps:
+                    move.set_archive(name, chain_all_temps[name])
+            if getattr(updater, "verbose", False):
+                for name in move.archive:
+                    print(f"[{type(move).__name__}] {name}: final archive (discard {discard}) "
+                          f"per mode {move.archive_counts(name)}")
+
     def _write_acc_rate(self, samp, current_it):
         acc_rates_txt = [f"{np.mean(mv.acceptance_fraction[0]):.5f}" for mv in samp.moves]
         swaps_rate = "\t".join([f"{x:.5f}" for x in samp.swap_acceptance_fraction[:3]])
@@ -770,21 +799,29 @@ class Update_container(object):
             ]
 
             chain = None
-            chain_all_temps = None
+            chain_all_temps = {}  # discard -> samples of every temperature
             if any(updater.needs_chain and not getattr(updater, "needs_all_temps", False)
                    for _, updater in due_updaters):
                 chain = self._build_chain(samp, discard)
-            if any(getattr(updater, "needs_all_temps", False) for _, updater in due_updaters):
-                chain_all_temps = self._build_chain_all_temps(samp, discard)
 
             for inds, updater in due_updaters:
                 move = _resolve_move(samp.moves, inds)
                 if getattr(updater, "needs_all_temps", False):
-                    updater(move, chain_all_temps)
+                    # rolling archive: only the last archive_window iterations
+                    window = getattr(updater, "archive_window", None)
+                    d = discard if window is None else max(0, current_it - window)
+                    if d not in chain_all_temps:
+                        chain_all_temps[d] = self._build_chain_all_temps(samp, d)
+                    updater(move, chain_all_temps[d])
                 elif updater.needs_chain:
                     updater(move, chain)
                 else:
                     updater(move)
+        elif not self._final_archive_done:
+            # end of the adaptation: rolling archives go back to the standard chain
+            # cut once, then stay fixed (gamma is no longer adapted)
+            self._final_archive_refresh(samp, discard)
+            self._final_archive_done = True
 
         if (current_it > 1) and (current_it % self._dump_interval == 0):
             self._dump_move_info(samp)
